@@ -1,0 +1,123 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const C = require('../core.js');
+
+const fresh = () => {
+  const s = C.createState();
+  s.profile.plan = 'pro';
+  return s;
+};
+
+test('toHalalas validates and rounds half-up', () => {
+  assert.equal(C.toHalalas('12.34'), 1234);
+  assert.equal(C.toHalalas('12.345'), 1235);
+  assert.equal(C.toHalalas('12.344'), 1234);
+  assert.equal(C.toHalalas('0'), 0);
+  assert.throws(() => C.toHalalas('-1'));
+  assert.throws(() => C.toHalalas('abc'));
+});
+
+test('fromHalalas guards invalid values', () => {
+  assert.equal(C.fromHalalas(1234), 12.34);
+  assert.throws(() => C.fromHalalas(-1));
+  assert.throws(() => C.fromHalalas(1.5));
+});
+
+test('monthKey and shiftMonth', () => {
+  assert.equal(C.monthKey('2026-03-15'), '2026-03');
+  assert.equal(C.shiftMonth('2026-01', -1), '2025-12');
+  assert.equal(C.shiftMonth('2025-12', 1), '2026-01');
+});
+
+test('category tree depth, move, and child budget guard', () => {
+  const s = fresh();
+  const root = C.addCategory(s, { name: 'Root', monthlyBudget: '1000' });
+  const child = C.addCategory(s, { name: 'Child', parentId: root.id, monthlyBudget: '400' });
+  assert.throws(() => C.addCategory(s, { name: 'Child', parentId: root.id }));
+  assert.throws(() => C.updateCategory(s, child.id, { monthlyBudget: '1500' }));
+  C.updateCategory(s, child.id, { monthlyBudget: '300' });
+  assert.equal(s.categories.find(c => c.id === child.id).monthlyBudget, 30000);
+});
+
+test('transactions: add/update/delete keep totals correct', () => {
+  const s = fresh();
+  const cat = C.addCategory(s, { name: 'Coffee' });
+  const t = C.addTransaction(s, { name: 'Latte', amount: '18.50', categoryId: cat.id });
+  assert.equal(C.summary(s).spent, 1850);
+  C.updateTransaction(s, t.id, { amount: '20.00' });
+  assert.equal(C.summary(s).spent, 2000);
+  C.deleteTransaction(s, t.id);
+  assert.equal(C.summary(s).spent, 0);
+});
+
+test('wishlist convert = exactly one transaction (no double count)', () => {
+  const s = fresh();
+  const cat = C.addCategory(s, { name: 'Tech' });
+  const w = C.addWishlist(s, { name: 'Headset', targetPrice: '300', categoryId: cat.id });
+  C.convertWishlist(s, w.id, { force: true });
+  assert.equal(s.transactions.length, 1);
+  assert.equal(C.summary(s).spent, 30000);
+  assert.throws(() => C.convertWishlist(s, w.id, { force: true }));
+});
+
+test('vault deposit/withdraw/transfer do not double count', () => {
+  const s = fresh();
+  const v1 = C.addVault(s, { name: 'Emergency', initial: '100' });
+  const v2 = C.addVault(s, { name: 'Travel' });
+  C.vaultMove(s, { type: 'transfer', from: v1.id, to: v2.id, amount: '40' });
+  assert.equal(C.vaultBalance(s, v1.id), 6000);
+  assert.equal(C.vaultBalance(s, v2.id), 4000);
+  assert.equal(C.vaultSummary(s).allocated, 10000);
+  assert.equal(s.transactions.length, 0);
+});
+
+test('carryForward is persisted and chained across months', () => {
+  const s = fresh();
+  s.profile.carryForward = true;
+  s.budgets['2026-01'] = { total: 100000, carry: 0, carryComputed: true };
+  const cat = C.addCategory(s, { name: 'X' });
+  C.addTransaction(s, { name: 'big', amount: '700', categoryId: cat.id, date: '2026-01-15' });
+  C.ensureBudget(s, '2026-02');
+  assert.equal(s.budgets['2026-02'].carry, 30000);
+  assert.equal(s.budgets['2026-02'].total, 100000);
+  C.addTransaction(s, { name: 'feb', amount: '500', categoryId: cat.id, date: '2026-02-10' });
+  C.ensureBudget(s, '2026-03');
+  assert.equal(s.budgets['2026-03'].carry, 80000);
+});
+
+test('validateState repairs corrupted import', () => {
+  const bad = {
+    version: 2,
+    profile: {},
+    budgets: { '2026-01': { total: -5, carry: 'x' } },
+    categories: [{ id: 'c1', name: 'Good', monthlyBudget: 500 }, { name: 'NoId' }],
+    transactions: [
+      { id: 't1', name: 'ok', amount: 100, categoryId: 'c1', date: '2026-01-01' },
+      { id: 't2', name: 'badcat', amount: 100, categoryId: 'nope' },
+      { id: 't3', name: 'neg', amount: -50, categoryId: 'c1' }
+    ],
+    wishlist: [], goals: [], notices: [], projects: [], vaults: [], vaultLog: []
+  };
+  const s = C.validateState(bad);
+  assert.equal(s.categories.length, 1);
+  assert.equal(s.transactions.length, 1);
+  assert.equal(s.budgets['2026-01'].total, 0);
+  assert.equal(s.budgets['2026-01'].carry, 0);
+});
+
+test('report change compares previous month', () => {
+  const s = fresh();
+  const cat = C.addCategory(s, { name: 'Food' });
+  C.addTransaction(s, { name: 'a', amount: '100', categoryId: cat.id, date: '2026-01-10' });
+  C.addTransaction(s, { name: 'b', amount: '150', categoryId: cat.id, date: '2026-02-10' });
+  const r = C.report(s, '2026-02');
+  assert.equal(r.spent, 15000);
+  assert.equal(r.previousSpent, 10000);
+  assert.equal(r.change, 50);
+});
+
+test('free plan caps active categories at 5', () => {
+  const s = C.createState();
+  for (let i = 0; i < 5; i++) C.addCategory(s, { name: 'C' + i });
+  assert.throws(() => C.addCategory(s, { name: 'C6' }));
+});
